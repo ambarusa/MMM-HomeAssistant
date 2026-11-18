@@ -1,5 +1,7 @@
 "use strict";
-const { exec } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const { exec, spawn } = require("child_process");
 const NodeHelper = require("node_helper");
 const Log = require("logger");
 const mqtt = require("mqtt");
@@ -34,8 +36,7 @@ module.exports = NodeHelper.create({
 					// No clients connected, disconnect from MQTT
 					if (this.client) {
 						Log.debug("No clients connected, disconnecting from MQTT");
-						this.client.end();
-						this.client = null;
+						this.disconnectMQTT();
 					}
 				}
 			});
@@ -58,6 +59,93 @@ module.exports = NodeHelper.create({
 		if (!this.canPublish()) return false;
 		this.client.publish(topic, payload, options);
 		return true;
+	},
+
+	disconnectMQTT () {
+		const client = this.client;
+		if (!client) return;
+
+		this.client = null;
+		const endClient = () => client.end();
+
+		if (!client.connected || client.disconnecting) {
+			endClient();
+			return;
+		}
+
+		client.publish(this.availabilityTopic, "offline", { retain: true, qos: 1 }, (err) => {
+			if (err) {
+				Log.error("Failed to publish offline availability before disconnect", {
+					topic: this.availabilityTopic,
+					error: err
+				});
+			}
+			endClient();
+		});
+	},
+
+	updateProcessEnvironment () {
+		return {
+			...process.env,
+			MM_UPDATE_MQTT_SERVER: this.normalizeMqttServer(this.config.mqttServer),
+			MM_UPDATE_MQTT_PORT: String(this.config.mqttPort || 1883),
+			MM_UPDATE_MQTT_USERNAME: this.config.username || "",
+			MM_UPDATE_MQTT_PASSWORD: this.config.password || "",
+			MM_UPDATE_STATE_TOPIC: `${this.stateTopic}/update/state`,
+			MM_UPDATE_STATUS_TOPIC: `${this.stateTopic}/update/status`,
+			MM_UPDATE_PM2_PROCESS_NAME: this.config.pm2ProcessName || "mm"
+		};
+	},
+
+	isUpdateMonitoringEnabled () {
+		return !(this.config && this.config.updateMonitoring === false);
+	},
+
+	resolveUpdateScript () {
+		return path.join(__dirname, "custom_commands", "update_MM.sh");
+	},
+
+	resolveUpdateDirectory () {
+		return path.resolve(__dirname, "../..");
+	},
+
+	launchUpdateProcess (mode) {
+		if (!this.isUpdateMonitoringEnabled()) {
+			return;
+		}
+
+		const scriptPath = this.resolveUpdateScript();
+		if (!fs.existsSync(scriptPath)) {
+			Log.error("MagicMirror updater script does not exist", {
+				script: scriptPath,
+				mode
+			});
+			return;
+		}
+
+		const child = spawn("bash", [scriptPath, `--${mode}`, this.resolveUpdateDirectory()], {
+			detached: true,
+			stdio: "ignore",
+			env: this.updateProcessEnvironment()
+		});
+		child.on("error", (err) => {
+			Log.error("Failed to start MagicMirror updater", {
+				mode,
+				script: scriptPath,
+				error: err
+			});
+		});
+		child.unref();
+	},
+
+	scheduleUpdateChecks () {
+		if (!this.isUpdateMonitoringEnabled() || this.updateCheckTimer) return;
+
+		this.launchUpdateProcess("check");
+		this.updateCheckTimer = setInterval(() => {
+			this.launchUpdateProcess("check");
+		}, 24 * 60 * 60 * 1000);
+		this.updateCheckTimer.unref();
 	},
 
 	connectMQTT () {
@@ -143,6 +231,9 @@ module.exports = NodeHelper.create({
 
 	subscribeToSetTopics () {
 		const topics = [this.setTopic];
+		if (this.isUpdateMonitoringEnabled()) {
+			topics.push(`${this.setTopic}/update`);
+		}
 		if (this.config.pm2ProcessName) {
 			topics.push(`${this.setTopic}/restart`);
 		}
@@ -216,6 +307,19 @@ module.exports = NodeHelper.create({
 		if (topic === `${this.setTopic}/refresh`) {
 			Log.info("Refresh command received", { topic });
 			this.handleRefresh();
+		}
+
+		if (topic === `${this.setTopic}/update`) {
+			if (message.toString() === "install") {
+				Log.info("MagicMirror update command received", { topic });
+				this.launchUpdateProcess("install");
+			} else {
+				Log.warn("Ignoring invalid MagicMirror update command", {
+					topic,
+					payload: message.toString()
+				});
+			}
+			return;
 		}
 
 		// Handle custom commands
@@ -517,6 +621,37 @@ module.exports = NodeHelper.create({
 				payloads.push(JSON.stringify(combinedJson));
 			}
 
+			if (this.isUpdateMonitoringEnabled()) {
+				const updateJson = {
+					availability_topic: this.availabilityTopic,
+					state_topic: `${this.stateTopic}/update/state`,
+					command_topic: `${this.setTopic}/update`,
+					payload_install: "install",
+					entity_category: "config",
+					name: "MagicMirror Update",
+					title: "MagicMirror and modules",
+					default_entity_id: `update.${deviceId}_software`,
+					unique_id: `${deviceId}_software_update`
+				};
+				const updateConfigTopic = `${this.config.autodiscoveryTopic}/update/${deviceId}/software/config`;
+				topics.push(updateConfigTopic);
+				payloads.push(JSON.stringify({ ...deviceJson, ...updateJson }));
+
+				const statusJson = {
+					availability_topic: this.availabilityTopic,
+					state_topic: `${this.stateTopic}/update/status`,
+					value_template: "{{ value_json.display_status }}",
+					json_attributes_topic: `${this.stateTopic}/update/status`,
+					entity_category: "diagnostic",
+					name: "Update Process",
+					default_entity_id: `sensor.${deviceId}_update_process`,
+					unique_id: `${deviceId}_update_status`
+				};
+				const statusConfigTopic = `${this.config.autodiscoveryTopic}/sensor/${deviceId}/update_status/config`;
+				topics.push(statusConfigTopic);
+				payloads.push(JSON.stringify({ ...deviceJson, ...statusJson }));
+			}
+
 			if (this.config.customCommands && Array.isArray(this.config.customCommands)) {
 				this.config.customCommands.forEach((cmd) => {
 					if (cmd.name && cmd.command) {
@@ -637,6 +772,7 @@ module.exports = NodeHelper.create({
 			});
 			this.watchEndpoints();
 			this.connectMQTT();
+			this.scheduleUpdateChecks();
 
 			if (this.config.device && this.config.device.some((device) => device.gpio)) {
 				// this.initGPIO();

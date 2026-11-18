@@ -20,6 +20,7 @@ The module uses MQTT autodiscovery to automatically create entities in Home Assi
 - Control visibility of individual MagicMirror modules as switches
 - Restart MagicMirror process via Home Assistant
 - Execute custom bash commands/scripts via Home Assistant
+- Check for and install MagicMirror and module updates with a native Home Assistant Update entity
 
 ## Installation
 
@@ -64,11 +65,12 @@ To use this module, add it to the modules array in the `config/config.js` file:
         monitorOffCommand: 'xrandr -d :0 --output HDMI-1 --off',
         pm2ProcessName: 'mm',
         refreshBrowser: true,
+        updateMonitoring: true,
         customCommands: [
             {
-                name: 'Update MagicMirror',
-                command: 'bash ~/MagicMirror/modules/MMM-HomeAssistant/custom_commands/update_MM.sh'
-            }
+                name: 'Say Hello',
+                command: 'echo "Hello from MagicMirror!"'
+            },
         ]
     }
 },
@@ -100,6 +102,7 @@ Using Wayland, the xrandr commands to pull monitor status and control on/off do 
 | `moduleControl`       | boolean  | `true`              | Make modules controllable as switch entities.                                                                       |
 | `pm2ProcessName`      | string   | *(none)*            | If set, allows MagicMirror to be restarted via Home Assistant.                                                      |
 | `refreshBrowser`      | boolean  | `true`              | If enabled, will programmatically open and close a browser to refresh MagicMirror clients on other instances.       |
+| `updateMonitoring`    | boolean  | `true`              | Enables the built-in update checker and native MQTT Update entity. Set to `false` to disable it.                    |
 | `customCommands`      | array    | *(none)*            | Array of custom commands to execute. See [Custom Commands](#custom-commands) section below.                         |
 
 ## Home Assistant Integration
@@ -112,19 +115,24 @@ You can define custom bash commands or scripts that Home Assistant can trigger. 
 
 ### Update script (update_MM.sh)
 
-The sample script at `custom_commands/update_MM.sh` performs a full MagicMirror update cycle with logging and safety checks. In short, it:
+Update monitoring is enabled by default. The module locates its built-in `custom_commands/update_MM.sh` and the MagicMirror root relative to its own directory, so no script or directory path is needed in the config. It discovers a native [Home Assistant MQTT Update entity](https://www.home-assistant.io/integrations/update.mqtt/) and a diagnostic Update Status sensor. The helper checks upstream Git refs at startup and once per day. The Update entity represents the combined state of the MagicMirror core repository and Git-backed `MMM-*` modules; its installed/latest version values are aggregate commit fingerprints, not release labels. Home Assistant can surface “update available” on the entity; mobile push notifications require a separate Home Assistant automation. Set `updateMonitoring: false` to disable the checker and its entities.
 
-- Rotates its log every 5 runs and writes to `custom_commands/update_MM.log`.
-- Uses a lock file to prevent concurrent runs.
-- Updates the MagicMirror base repo with `git pull`, then runs `npm run install-mm` if changes were pulled.
-- Updates every `MMM-*` module under `modules/` with `git pull` and `npm install` when needed.
+Pressing Install runs the script as a detached process so it can continue after `pm2 restart` replaces the module's Node helper. The native Update entity reports availability and coarse progress (`in_progress` and `update_percentage`). A separate diagnostic **Update Process** sensor describes the operation (`Idle`, `Updating`, `Restarting`, `Completed`, or `Failed`), rather than duplicating the Update entity's up-to-date state. The script uses fast-forward-only Git pulls; local divergence or other update errors are reported as failures rather than silently treated as success. The existing generic custom command buttons continue to work independently.
+
+The sample script performs the update cycle with logging and safety checks. In short, it:
+
+- Rotates its log every 5 runs and writes to `modules/MMM-HomeAssistant/custom_commands/update_MM.log` (the `custom_commands` directory beside the built-in script).
+- Uses a lock file to prevent concurrent checks or updates.
+- Checks upstream refs for MagicMirror and Git-backed `MMM-*` modules; a check does not install changes.
+- Updates the MagicMirror base repo with a fast-forward-only pull, then runs `npm run install-mm` if changes were pulled.
+- Updates Git-backed `MMM-*` modules under `modules/` with fast-forward-only pulls and runs `npm install` when needed.
 - Restarts MagicMirror with `pm2 restart` if updates were applied (configurable via `PM2_PROCESS_NAME`, default `mm`).
 
 Notes:
 
-- The script does a `git reset --hard HEAD` in the base repo and in each module to avoid conflicts. If you keep local changes, they will be discarded.
-- You can pass a MagicMirror path as the first argument; otherwise it defaults to `~/MagicMirror`.
-- If `pm2` is not installed, the script will skip restart and log a reminder.
+- The script does not reset local changes. If a repository has diverged from its upstream, the fast-forward-only update fails and is reported in Home Assistant.
+- The module passes the MagicMirror root automatically; when run manually, the script defaults to `~/MagicMirror` or accepts a root directory as an argument.
+- If `pm2` is unavailable or the restart fails after changes were applied, the update is reported as failed.
 
 ### Configuration
 
@@ -132,10 +140,6 @@ Add a `customCommands` array to your config:
 
 ```js
 customCommands: [
-  {
-    name: 'Update MagicMirror',
-    command: 'bash ~/MagicMirror/modules/MMM-HomeAssistant/custom_commands/update_MM.sh'
-  },
   {
     name: 'Say Hello',
     command: 'echo "Hello from MagicMirror!"'
