@@ -272,26 +272,51 @@ aggregate_version() {
   done | sha256sum | awk '{ print $1 }'
 }
 
+calculate_update_versions() {
+  local installed_fingerprint
+  local latest_fingerprint
+
+  installed_fingerprint=$(aggregate_version installed) || {
+    log_error "Failed to determine installed repository versions"
+    return 1
+  }
+  latest_fingerprint=$(aggregate_version latest) || {
+    log_error "Failed to determine upstream repository versions"
+    return 1
+  }
+
+  INSTALLED_VERSION="1.0.0+${installed_fingerprint}"
+  if [ "$installed_fingerprint" = "$latest_fingerprint" ]; then
+    LATEST_VERSION="$INSTALLED_VERSION"
+  else
+    LATEST_VERSION="1.0.1+${latest_fingerprint}"
+  fi
+}
+
 check_for_updates() {
   local mm_dir="$1"
   local message
+  local fetch_failed=0
 
   collect_repositories "$mm_dir"
-  if ! fetch_repositories; then
-    publish_update_status "check_failed" "Could not check upstream refs; the previous update result is unchanged"
+  fetch_repositories || fetch_failed=1
+
+  if ! calculate_update_versions; then
+    publish_update_status "check_failed" "Could not determine repository versions"
     return 1
   fi
 
-  INSTALLED_VERSION=$(aggregate_version installed) || {
-    log_error "Failed to determine installed repository versions"
-    publish_update_status "check_failed" "Could not determine installed repository versions"
+  if [ "$fetch_failed" -eq 1 ]; then
+    if [ "$INSTALLED_VERSION" = "$LATEST_VERSION" ]; then
+      INSTALLED_VERSION=""
+      LATEST_VERSION=""
+      message="Could not check upstream refs; the previous update result is unchanged"
+    else
+      message="Could not check all upstream refs; updates were found in repositories that could be checked"
+    fi
+    publish_update_status "check_failed" "$message"
     return 1
-  }
-  LATEST_VERSION=$(aggregate_version latest) || {
-    log_error "Failed to determine upstream repository versions"
-    publish_update_status "check_failed" "Could not determine upstream repository versions"
-    return 1
-  }
+  fi
 
   if [ "$INSTALLED_VERSION" = "$LATEST_VERSION" ]; then
     message="MagicMirror and tracked modules are up to date"
@@ -551,7 +576,7 @@ main() {
     restart_magicmirror || UPDATE_FAILED=1
   fi
   
-  INSTALLED_VERSION=$(aggregate_version installed) || UPDATE_FAILED=1
+  calculate_update_versions || UPDATE_FAILED=1
   end_time=$(date +%s)
   duration=$((end_time - START_TIME))
   

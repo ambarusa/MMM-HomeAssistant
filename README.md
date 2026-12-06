@@ -115,7 +115,7 @@ You can define custom bash commands or scripts that Home Assistant can trigger. 
 
 ### Update script (update_MM.sh)
 
-Update monitoring is enabled by default. The module locates its built-in `custom_commands/update_MM.sh` and the MagicMirror root relative to its own directory, so no script or directory path is needed in the config. It discovers a native [Home Assistant MQTT Update entity](https://www.home-assistant.io/integrations/update.mqtt/) and a diagnostic Update Status sensor. The helper checks upstream Git refs at startup and once per day. The Update entity represents the combined state of the MagicMirror core repository and Git-backed `MMM-*` modules; its installed/latest version values are aggregate commit fingerprints, not release labels. Home Assistant can surface “update available” on the entity; mobile push notifications require a separate Home Assistant automation. Set `updateMonitoring: false` to disable the checker and its entities.
+Update monitoring is enabled by default. The module locates its built-in `custom_commands/update_MM.sh` and the MagicMirror root relative to its own directory, so no script or directory path is needed in the config. It discovers a native [Home Assistant MQTT Update entity](https://www.home-assistant.io/integrations/update.mqtt/) and a diagnostic Update Status sensor. The helper checks upstream Git refs at startup and once per day. The Update entity represents the combined state of the MagicMirror core repository and Git-backed `MMM-*` modules. Its installed/latest versions are synthetic SemVer values (`1.0.0` when current, `1.0.1` when updates exist) with aggregate commit fingerprints in build metadata, so Home Assistant can reliably compare them. Home Assistant can surface “update available” on the entity; mobile push notifications require a separate Home Assistant automation. Set `updateMonitoring: false` to disable the checker and its entities.
 
 Pressing Install runs the script as a detached process so it can continue after `pm2 restart` replaces the module's Node helper. The native Update entity reports availability and coarse progress (`in_progress` and `update_percentage`). A separate diagnostic **Update Process** sensor describes the operation (`Idle`, `Updating`, `Restarting`, `Completed`, or `Failed`), rather than duplicating the Update entity's up-to-date state. The script uses fast-forward-only Git pulls; local divergence or other update errors are reported as failures rather than silently treated as success. The existing generic custom command buttons continue to work independently.
 
@@ -133,6 +133,7 @@ Notes:
 - The script does not reset local changes. If a repository has diverged from its upstream, the fast-forward-only update fails and is reported in Home Assistant.
 - The module passes the MagicMirror root automatically; when run manually, the script defaults to `~/MagicMirror` or accepts a root directory as an argument.
 - If `pm2` is unavailable or the restart fails after changes were applied, the update is reported as failed.
+- If fetching one repository fails, updates found in other successfully fetched repositories are still reported as available, while the Update Process sensor reports a failed check. Installation waits until all upstream refs can be checked.
 
 ### Configuration
 
