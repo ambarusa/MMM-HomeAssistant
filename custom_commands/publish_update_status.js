@@ -2,26 +2,14 @@
 
 const mqtt = require("mqtt");
 
-const [installedVersion, latestVersion, inProgressArg, percentageArg, status, message] = process.argv.slice(2);
+const [installedVersion, latestVersion, inProgressArg, percentageArg, message] = process.argv.slice(2);
 const server = process.env.MM_UPDATE_MQTT_SERVER;
 const stateTopic = process.env.MM_UPDATE_STATE_TOPIC;
-const statusTopic = process.env.MM_UPDATE_STATUS_TOPIC;
 
-if (!server || !stateTopic || !statusTopic || !status) {
-	console.error("Missing MQTT update status configuration or status value.");
+if (!server || !stateTopic) {
+	console.error("Missing MQTT update state configuration.");
 	process.exit(1);
 }
-
-const displayStatus = {
-	available: "Idle",
-	up_to_date: "Idle",
-	installing: "Updating",
-	restarting: "Restarting",
-	success: "Completed",
-	failed: "Failed",
-	check_failed: "Check failed",
-	busy: "Already running"
-}[status] || status.replace(/_/g, " ");
 
 const options = {
 	clientId: `MMM_HA_Update_${process.pid}`,
@@ -34,17 +22,7 @@ if (process.env.MM_UPDATE_MQTT_USERNAME) options.username = process.env.MM_UPDAT
 if (process.env.MM_UPDATE_MQTT_PASSWORD) options.password = process.env.MM_UPDATE_MQTT_PASSWORD;
 
 const client = mqtt.connect(server, options);
-const payloads = [{
-	topic: statusTopic,
-	payload: JSON.stringify({
-		status,
-		display_status: displayStatus,
-		message: message || "",
-		updated_at: new Date().toISOString(),
-		installed_version: installedVersion || "",
-		latest_version: latestVersion || ""
-	})
-}];
+const payloads = [];
 
 if (installedVersion && latestVersion) {
 	const updateState = {
@@ -58,6 +36,12 @@ if (installedVersion && latestVersion) {
 		topic: stateTopic,
 		payload: JSON.stringify(updateState)
 	});
+}
+
+if (payloads.length === 0) {
+	console.error("Missing installed/latest version values for the MQTT update state.");
+	client.end(true);
+	process.exit(1);
 }
 
 let finished = false;

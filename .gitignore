@@ -104,4 +104,3 @@ dist
 .tern-port
 # Custom commands logs and state files
 custom_commands/update_MM.log*
-custom_commands/update_MM.count

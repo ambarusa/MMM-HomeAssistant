@@ -12,16 +12,16 @@ set -o pipefail
 DEFAULT_MM_DIR="${HOME}/MagicMirror"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_FILE="${MM_UPDATE_LOG_FILE:-${SCRIPT_DIR}/update_MM.log}"
-LOG_COUNT_FILE="${MM_UPDATE_LOG_COUNT_FILE:-${SCRIPT_DIR}/update_MM.count}"
-MAX_EXECUTIONS_PER_LOG=5
 LOCK_FILE="${MM_UPDATE_LOCK_FILE:-/tmp/magicmirror_update.lock}"
 PM2_PROCESS_NAME="${MM_UPDATE_PM2_PROCESS_NAME:-${PM2_PROCESS_NAME:-mm}}"
 UPDATE_MODE="install"
 LOCK_OWNED=0
+LOCK_FAILURE_REASON=""
 UPDATE_FAILED=0
 INSTALLED_VERSION=""
 LATEST_VERSION=""
 declare -a REPOSITORIES=()
+declare -a AVAILABLE_UPDATE_NAMES=()
 
 # Colors for console output (disabled if not a TTY)
 if [ -t 1 ]; then
@@ -49,33 +49,29 @@ START_TIME=$(date +%s)
 # Logging Functions
 # ============================================================================
 
-# Handle log rotation after every 5 executions
+# Keep the active log and two previous runs.
 rotate_logs() {
-  local count=0
-  if [ -f "$LOG_COUNT_FILE" ]; then
-    count=$(cat "$LOG_COUNT_FILE" 2>/dev/null || echo 0)
+  if [ -f "${LOG_FILE}.1" ] && ! mv -f "${LOG_FILE}.1" "${LOG_FILE}.2"; then
+    printf '[%s] Failed to rotate log file %s.1\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$LOG_FILE" >&2
+    return 1
   fi
-  
-  count=$((count + 1))
-  
-  if [ $count -ge $MAX_EXECUTIONS_PER_LOG ]; then
-    # Rotate existing logs
-    if [ -f "$LOG_FILE" ]; then
-      for i in {4..1}; do
-        [ -f "${LOG_FILE}.${i}" ] && mv "${LOG_FILE}.${i}" "${LOG_FILE}.$((i+1))"
-      done
-      mv "$LOG_FILE" "${LOG_FILE}.1"
-    fi
-    count=0
+
+  if [ -f "$LOG_FILE" ] && ! mv -f "$LOG_FILE" "${LOG_FILE}.1"; then
+    printf '[%s] Failed to rotate log file %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$LOG_FILE" >&2
+    return 1
   fi
-  
-  echo $count > "$LOG_COUNT_FILE" 2>/dev/null || true
+}
+
+log_stderr() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >&2
 }
 
 # Simplified log with timestamp to file and console
 log_msg() {
   local level="$1"
   local msg="$2"
+  [ "$UPDATE_MODE" = "check" ] && return 0
+
   local timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
   local formatted="[$timestamp] $msg"
   
@@ -107,6 +103,7 @@ command_exists() {
 # Check lock file to prevent concurrent runs
 check_lock() {
   local lock_pid
+  LOCK_FAILURE_REASON=""
   if ( set -o noclobber; printf '%s\n' "$$" > "$LOCK_FILE" ) 2>/dev/null; then
     LOCK_OWNED=1
     return 0
@@ -114,7 +111,7 @@ check_lock() {
 
   lock_pid=$(cat "$LOCK_FILE" 2>/dev/null || true)
   if [[ "$lock_pid" =~ ^[0-9]+$ ]] && kill -0 "$lock_pid" 2>/dev/null; then
-    log_warn "Another update process is already running (PID: $lock_pid)"
+    LOCK_FAILURE_REASON="Another update process is already running (PID: $lock_pid)"
     return 1
   fi
 
@@ -124,16 +121,18 @@ check_lock() {
     return 0
   fi
 
-  log_warn "Could not acquire update lock"
+  LOCK_FAILURE_REASON="Could not acquire update lock"
   return 1
 }
 
 # Clean up lock file and temp resources
 cleanup() {
-  if [ "$LOCK_OWNED" -eq 1 ] && [ "$(cat "$LOCK_FILE" 2>/dev/null)" = "$$" ]; then
-    rm -f "$LOCK_FILE"
+  if [ "$LOCK_OWNED" -eq 1 ]; then
+    if [ "$(cat "$LOCK_FILE" 2>/dev/null)" = "$$" ]; then
+      rm -f "$LOCK_FILE"
+    fi
+    log_info "Cleanup complete"
   fi
-  log_info "Cleanup complete"
 }
 
 # Trap errors and cleanup
@@ -147,14 +146,24 @@ publish_update_status() {
 
   log_info "Update status: $status - $message"
 
-  if [ -z "${MM_UPDATE_MQTT_SERVER:-}" ] || [ -z "${MM_UPDATE_STATE_TOPIC:-}" ] || [ -z "${MM_UPDATE_STATUS_TOPIC:-}" ]; then
-    log_info "MQTT update status not configured; reporting to log only"
+  if [ -z "${MM_UPDATE_MQTT_SERVER:-}" ] || [ -z "${MM_UPDATE_STATE_TOPIC:-}" ]; then
+    log_info "MQTT update state not configured; reporting to log only"
     return 0
   fi
 
+  if [ -z "$INSTALLED_VERSION" ] || [ -z "$LATEST_VERSION" ]; then
+    if [ "$UPDATE_MODE" = "install" ] && [ "$status" = "failed" ]; then
+      INSTALLED_VERSION="Installed"
+      LATEST_VERSION="Update available"
+    else
+      log_info "Leaving MQTT update state unchanged because repository versions are unavailable"
+      return 0
+    fi
+  fi
+
   if ! node "$SCRIPT_DIR/publish_update_status.js" \
-    "$INSTALLED_VERSION" "$LATEST_VERSION" "$in_progress" "$progress" "$status" "$message"; then
-    log_error "Failed to publish update status: $status"
+    "$INSTALLED_VERSION" "$LATEST_VERSION" "$in_progress" "$progress" "$message"; then
+    log_error "Failed to publish update state: $status"
   fi
 }
 
@@ -272,6 +281,41 @@ aggregate_version() {
   done | sha256sum | awk '{ print $1 }'
 }
 
+collect_available_update_names() {
+  local repo
+  local upstream
+  local ahead
+
+  AVAILABLE_UPDATE_NAMES=()
+  for repo in "${REPOSITORIES[@]}"; do
+    upstream=$(get_upstream_ref "$repo") || continue
+    ahead=$(git -C "$repo" rev-list --count "HEAD..$upstream") || return 1
+    [ "$ahead" -gt 0 ] || continue
+
+    if [ "$repo" = "${REPOSITORIES[0]}" ]; then
+      AVAILABLE_UPDATE_NAMES+=("MagicMirror")
+    else
+      AVAILABLE_UPDATE_NAMES+=("$(basename "$repo")")
+    fi
+  done
+}
+
+format_available_update_summary() {
+  local name
+  local summary=""
+
+  for name in "${AVAILABLE_UPDATE_NAMES[@]}"; do
+    [ -n "$summary" ] && summary+=", "
+    summary+="$name"
+  done
+
+  if [ -n "$summary" ]; then
+    printf 'Updates available: %s' "$summary"
+  else
+    printf 'Updates are available for MagicMirror or tracked modules'
+  fi
+}
+
 calculate_update_versions() {
   local installed_fingerprint
   local latest_fingerprint
@@ -285,11 +329,17 @@ calculate_update_versions() {
     return 1
   }
 
-  INSTALLED_VERSION="1.0.0+${installed_fingerprint}"
+  INSTALLED_VERSION="Up to date"
   if [ "$installed_fingerprint" = "$latest_fingerprint" ]; then
     LATEST_VERSION="$INSTALLED_VERSION"
+    AVAILABLE_UPDATE_NAMES=()
   else
-    LATEST_VERSION="1.0.1+${latest_fingerprint}"
+    INSTALLED_VERSION="Installed"
+    LATEST_VERSION="Update available"
+    collect_available_update_names || {
+      log_error "Failed to determine which repositories have updates"
+      return 1
+    }
   fi
 }
 
@@ -312,7 +362,7 @@ check_for_updates() {
       LATEST_VERSION=""
       message="Could not check upstream refs; the previous update result is unchanged"
     else
-      message="Could not check all upstream refs; updates were found in repositories that could be checked"
+      message="Could not check all upstream refs; $(format_available_update_summary)"
     fi
     publish_update_status "check_failed" "$message"
     return 1
@@ -322,8 +372,12 @@ check_for_updates() {
     message="MagicMirror and tracked modules are up to date"
     publish_update_status "up_to_date" "$message"
   else
-    message="Updates are available for MagicMirror or tracked modules"
-    publish_update_status "available" "$message"
+    message=$(format_available_update_summary)
+    if [ "$UPDATE_MODE" = "install" ]; then
+      publish_update_status "available" "$message" 0 true
+    else
+      publish_update_status "available" "$message"
+    fi
   fi
 }
 
@@ -515,28 +569,35 @@ main() {
         if [ -z "$requested_dir" ]; then
           requested_dir="$arg"
         else
-          log_error "Unexpected argument: $arg"
+          log_stderr "Unexpected argument: $arg"
           return 2
         fi
         ;;
     esac
   done
 
-  rotate_logs
-  
-  log_info "=========================================="
-  log_info "MagicMirror Update Script (${UPDATE_MODE})"
-  log_info "=========================================="
-  log_info "Log file: $LOG_FILE"
-  
   if ! check_lock; then
     if [ "$UPDATE_MODE" = "check" ]; then
-      log_info "Skipping update check because another update process holds the lock"
       return 0
     fi
-    publish_update_status "busy" "Another update is already running"
+    log_stderr "$LOCK_FAILURE_REASON"
+    if [ "$LOCK_FAILURE_REASON" = "Could not acquire update lock" ]; then
+      publish_update_status "failed" "Could not acquire update lock"
+    fi
     return 1
   fi
+
+  if [ "$UPDATE_MODE" = "install" ]; then
+    if ! rotate_logs; then
+      publish_update_status "failed" "Could not rotate update logs"
+      return 1
+    fi
+  fi
+
+  log_info "=========================================="
+  log_info "MagicMirror Update Script"
+  log_info "=========================================="
+  log_info "Log file: $LOG_FILE"
 
   if ! check_requirements; then
     publish_update_status "failed" "Required commands are missing"

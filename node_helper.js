@@ -9,6 +9,8 @@ const puppeteer = require("puppeteer");
 const si = require("systeminformation");
 // const Gpio = require('onoff').Gpio;
 
+const UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+
 module.exports = NodeHelper.create({
 	start () {
 		Log.info("Module started");
@@ -92,7 +94,6 @@ module.exports = NodeHelper.create({
 			MM_UPDATE_MQTT_USERNAME: this.config.username || "",
 			MM_UPDATE_MQTT_PASSWORD: this.config.password || "",
 			MM_UPDATE_STATE_TOPIC: `${this.stateTopic}/update/state`,
-			MM_UPDATE_STATUS_TOPIC: `${this.stateTopic}/update/status`,
 			MM_UPDATE_PM2_PROCESS_NAME: this.config.pm2ProcessName || "mm"
 		};
 	},
@@ -123,19 +124,62 @@ module.exports = NodeHelper.create({
 			return;
 		}
 
-		const child = spawn("bash", [scriptPath, `--${mode}`, this.resolveUpdateDirectory()], {
-			detached: true,
-			stdio: "ignore",
-			env: this.updateProcessEnvironment()
-		});
-		child.on("error", (err) => {
-			Log.error("Failed to start MagicMirror updater", {
-				mode,
-				script: scriptPath,
-				error: err
+		const startUpdater = () => {
+			const child = spawn("bash", [scriptPath, `--${mode}`, this.resolveUpdateDirectory()], {
+				detached: true,
+				stdio: "ignore",
+				env: this.updateProcessEnvironment()
 			});
-		});
-		child.unref();
+			child.on("error", (err) => {
+				Log.error("Failed to start MagicMirror updater", {
+					mode,
+					script: scriptPath,
+					error: err
+				});
+				if (mode === "install" && this.canPublish()) {
+					const topic = `${this.stateTopic}/update/state`;
+					const failedState = {
+						installed_version: "Installed",
+						latest_version: "Update available",
+						in_progress: false,
+						update_percentage: 0,
+						release_summary: "Failed to start update"
+					};
+					this.client.publish(topic, JSON.stringify(failedState), { qos: 1, retain: true }, (publishError) => {
+						if (publishError) {
+							Log.error("Failed to publish update-start failure state", {
+								topic,
+								error: publishError
+							});
+						}
+					});
+				}
+			});
+			child.unref();
+		};
+
+		if (mode === "install" && this.canPublish()) {
+			const topic = `${this.stateTopic}/update/state`;
+			const state = {
+				installed_version: "Installed",
+				latest_version: "Update available",
+				in_progress: true,
+				update_percentage: 0,
+				release_summary: "Update requested"
+			};
+			this.client.publish(topic, JSON.stringify(state), { qos: 1, retain: true }, (err) => {
+				if (err) {
+					Log.error("Failed to publish update-started state", {
+						topic,
+						error: err
+					});
+				}
+				startUpdater();
+			});
+			return;
+		}
+
+		startUpdater();
 	},
 
 	scheduleUpdateChecks () {
@@ -144,7 +188,7 @@ module.exports = NodeHelper.create({
 		this.launchUpdateProcess("check");
 		this.updateCheckTimer = setInterval(() => {
 			this.launchUpdateProcess("check");
-		}, 24 * 60 * 60 * 1000);
+		}, UPDATE_CHECK_INTERVAL_MS);
 		this.updateCheckTimer.unref();
 	},
 
@@ -203,6 +247,18 @@ module.exports = NodeHelper.create({
 					topic: this.availabilityTopic,
 					payload: "online"
 				});
+			}
+
+			if (this.isUpdateMonitoringEnabled()) {
+				this.publishIfConnected(
+					`${this.stateTopic}/update/state`,
+					JSON.stringify({
+						installed_version: "Up to date",
+						latest_version: "Up to date",
+						in_progress: false
+					}),
+					{ retain: true }
+				);
 			}
 
 			// Subscribe to /set topics
@@ -628,7 +684,7 @@ module.exports = NodeHelper.create({
 					command_topic: `${this.setTopic}/update`,
 					payload_install: "install",
 					entity_category: "config",
-					name: "MagicMirror Update",
+					name: "Software",
 					title: "MagicMirror and modules",
 					default_entity_id: `update.${deviceId}_software`,
 					unique_id: `${deviceId}_software_update`
@@ -636,20 +692,6 @@ module.exports = NodeHelper.create({
 				const updateConfigTopic = `${this.config.autodiscoveryTopic}/update/${deviceId}/software/config`;
 				topics.push(updateConfigTopic);
 				payloads.push(JSON.stringify({ ...deviceJson, ...updateJson }));
-
-				const statusJson = {
-					availability_topic: this.availabilityTopic,
-					state_topic: `${this.stateTopic}/update/status`,
-					value_template: "{{ value_json.display_status }}",
-					json_attributes_topic: `${this.stateTopic}/update/status`,
-					entity_category: "diagnostic",
-					name: "Update Process",
-					default_entity_id: `sensor.${deviceId}_update_process`,
-					unique_id: `${deviceId}_update_status`
-				};
-				const statusConfigTopic = `${this.config.autodiscoveryTopic}/sensor/${deviceId}/update_status/config`;
-				topics.push(statusConfigTopic);
-				payloads.push(JSON.stringify({ ...deviceJson, ...statusJson }));
 			}
 
 			if (this.config.customCommands && Array.isArray(this.config.customCommands)) {
