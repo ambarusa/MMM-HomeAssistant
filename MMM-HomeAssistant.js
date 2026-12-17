@@ -9,6 +9,7 @@ Module.register("MMM-HomeAssistant", {
     monitorOnCommand: "",
     monitorOffCommand: "",
     refreshBrowser: true,
+    updateMonitoring: true,
   },
 
   start: function () {
